@@ -1,0 +1,18 @@
+## Builds every platform component from this checkout, so CI catches breakage without an app.
+dependencies:
+  eth_manager:
+    path: ../../components/eth_manager
+  mqtt_manager:
+    path: ../../components/mqtt_manager
+  config_manager:
+    path: ../../components/config_manager
+  log_manager:
+    path: ../../components/log_manager
+  ota_manager:
+    path: ../../components/ota_manager
+  ota_http_server:
+    path: ../../components/ota_http_server
+  node_provisioning:
+    path: ../../components/node_provisioning
+  idf:
+    version: ">=6.1.0"

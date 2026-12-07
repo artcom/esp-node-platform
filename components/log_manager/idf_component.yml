@@ -1,0 +1,4 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## cJSON left the ESP-IDF tree in v6.0 and is now a managed component.
+  espressif/cjson: "^1.7.19"

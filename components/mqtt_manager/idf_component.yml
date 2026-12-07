@@ -1,0 +1,6 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## ESP-MQTT left the ESP-IDF tree in v6.0 and is now a managed component.
+  espressif/mqtt: "^1.1.0"
+  ## cJSON left the ESP-IDF tree in v6.0 and is now a managed component.
+  espressif/cjson: "^1.7.19"

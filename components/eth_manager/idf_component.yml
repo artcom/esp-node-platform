@@ -1,0 +1,5 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## The LAN87xx PHY driver left the ESP-IDF tree in v6.0 and is now a
+  ## managed component (esp-eth-drivers).
+  espressif/lan87xx: "^1.1.0"
