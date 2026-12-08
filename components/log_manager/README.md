@@ -32,9 +32,9 @@ all change at runtime without a reboot.
 Whichever comes first:
 
 - **The buffer fills**: `LOG_MANAGER_MAX_LINES` (20) lines.
-- **The buffer goes quiet**: no new line for `LOG_MANAGER_IDLE_FLUSH_MS` (60 s) and at least
-  one line held. The upload task checks every `LOG_MANAGER_FLUSH_TICK_MS` (15 s), so a line
-  leaves within 60 to 75 s.
+- **The oldest line is old enough**: `LOG_MANAGER_FLUSH_AGE_MS` (60 s) since the batch's first
+  line, however many lines followed. The upload task checks every `LOG_MANAGER_FLUSH_TICK_MS`
+  (15 s), so every line leaves within 75 s, even on a device that logs steadily but slowly.
 - **`log_manager_flush_now()`**: uploads everything held, on the calling task, and retries
   waiting batches immediately. It works before `log_manager_start()`. Call it after boot
   completes and before every deliberate reboot (config change, after OTA, rollback), only with
@@ -42,12 +42,12 @@ Whichever comes first:
 
 **Keep `LOG_MANAGER_MAX_LINES` below the app's boot line count.** The active buffer is lost on
 an unplanned restart, so a node in a reboot loop must still ship its boot. If the boot log
-shrinks below the batch size, nothing leaves until the idle flush, which a fast reboot loop
+shrinks below the batch size, nothing leaves until the age flush, which a fast reboot loop
 never reaches. The two numbers move independently; re-check when one changes.
 
 Sizing (`log_manager.h`): 3 buffers × 20 lines × (160 bytes text + 8 bytes time + 1 byte level)
 ≈ 10.1 KB static RAM. Set
-`LOG_MANAGER_IDLE_FLUSH_MS` to `0` for fill-only, or `LOG_MANAGER_MAX_UPLOAD_ATTEMPTS` to `1`
+`LOG_MANAGER_FLUSH_AGE_MS` to `0` for fill-only, or `LOG_MANAGER_MAX_UPLOAD_ATTEMPTS` to `1`
 to drop on the first failure.
 
 ## Batch format
