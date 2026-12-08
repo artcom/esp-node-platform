@@ -1,7 +1,8 @@
 /**
- * log_manager — captures esp_log output into a RAM buffer pool, tags each
- * line with a real UTC timestamp (via SNTP), and periodically POSTs full
- * buffers to an HTTP log-ingestion endpoint.
+ * log_manager — captures esp_log output into a RAM buffer pool with each
+ * line's UTC time (via SNTP) and level, and periodically POSTs full buffers
+ * to an HTTP log-ingestion endpoint as {deviceId, timestamp, level, tag,
+ * message} lines.
  */
 #pragma once
 
@@ -23,7 +24,7 @@ extern "C" {
                                        * idle flush. At 30 the whole boot fell just under the threshold
                                        * and nothing left until the flush fired, which a node rebooting
                                        * faster than that never reaches. See README.md. */
-#define LOG_MANAGER_LINE_MAX_LEN  160  /* bytes per captured line, including the timestamp prefix */
+#define LOG_MANAGER_LINE_MAX_LEN  160  /* bytes per captured line of ESP-IDF output */
 #define LOG_MANAGER_POOL_SIZE     3    /* 1 active + up to 2 pending upload/backlog before the oldest is dropped */
 #define LOG_MANAGER_IDLE_FLUSH_MS 60000 /* a partly-filled buffer is uploaded anyway once no new line has
                                         * arrived for this long, so a line can't sit in RAM indefinitely on
@@ -60,10 +61,9 @@ extern "C" {
 
 typedef struct {
     const char *firmware_version;  /* tags each batch, e.g. esp_app_get_description()->version */
-    const char *timezone;          /* POSIX TZ string for display, e.g. "CET-1CEST,M3.5.0,M10.5.0/3"
-                                     * for Berlin (self-adjusts across DST). NULL/empty = UTC. Time is
-                                     * still synced and stored as true UTC internally (via SNTP) — this
-                                     * only affects how synced timestamps are formatted for the log line. */
+    const char *timezone;          /* POSIX TZ string for the app's local time, e.g.
+                                     * "CET-1CEST,M3.5.0,M10.5.0/3" for Berlin (self-adjusts across DST).
+                                     * NULL/empty = UTC. Log line timestamps are always UTC. */
 } log_manager_config_t;
 
 /**

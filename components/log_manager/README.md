@@ -1,7 +1,7 @@
 # log_manager
 
-Captures every `esp_log` line into RAM, timestamps it, and uploads batches as JSON over HTTP to a
-log server. Serial output is unchanged: the original handler is still chained through, so
+Captures every `esp_log` line into RAM with its time and level, and uploads batches as JSON over
+HTTP to a log server. Serial output is unchanged: the original handler is still chained through, so
 `idf.py monitor` shows what it always did. This is the main way to debug a node in the field.
 
 ## API
@@ -14,7 +14,7 @@ bool log_manager_wait_for_time_sync(uint32_t timeout_ms);
 void log_manager_set_server_url(const char *url);
 bool log_manager_has_server_url(void);
 void log_manager_set_ntp_server(const char *ntp_server);
-void log_manager_set_timezone(const char *tz);               // POSIX TZ rule, NULL/empty = UTC
+void log_manager_set_timezone(const char *tz);               // POSIX TZ rule for the app's local time; log times are UTC
 void log_manager_start(void);                                // starts the log_upload task
 bool log_manager_flush_now(uint32_t timeout_ms);             // synchronous, on the calling task
 ```
@@ -45,7 +45,8 @@ an unplanned restart, so a node in a reboot loop must still ship its boot. If th
 shrinks below the batch size, nothing leaves until the idle flush, which a fast reboot loop
 never reaches. The two numbers move independently; re-check when one changes.
 
-Sizing (`log_manager.h`): 3 buffers × 20 lines × 160 bytes = 9.6 KB static RAM. Set
+Sizing (`log_manager.h`): 3 buffers × 20 lines × (160 bytes text + 8 bytes time + 1 byte level)
+≈ 10.1 KB static RAM. Set
 `LOG_MANAGER_IDLE_FLUSH_MS` to `0` for fill-only, or `LOG_MANAGER_MAX_UPLOAD_ATTEMPTS` to `1`
 to drop on the first failure.
 
@@ -61,10 +62,24 @@ to drop on the first failure.
   "freeHeap": 234112,
   "uptimeMs": 883240,
   "lines": [
-    {"deviceId": "exhibitA-sensors-proximity-1", "message": "2026-09-01T14:32:07.881+02:00 I (12345) APP: ..."}
+    {"deviceId": "exhibitA-sensors-proximity-1", "timestamp": "2026-09-01T12:32:07.881Z", "level": "info", "tag": "APP", "message": "..."},
+    {"deviceId": "exhibitA-sensors-proximity-1", "msSinceBoot": 412, "level": "info", "tag": "APP", "message": "Firmware v1.0.0"}
   ]
 }
 ```
+
+Each line has the shared line fields of http-log-sink (#13):
+
+| Field | Value |
+|---|---|
+| `deviceId` | The MQTT client id |
+| `timestamp` | When the line was logged, ISO 8601 UTC with ms |
+| `msSinceBoot` | Instead of `timestamp`, for a line logged before the clock synced while the clock is still unsynced at upload |
+| `level` | From the ESP-IDF letter: `E` error, `W` warning, `I` info, `D`/`V` debug. `info` for output not from `ESP_LOGx` (plain `printf`) |
+| `tag` | The ESP-IDF tag; missing for output not from `ESP_LOGx` |
+| `message` | The text after `TAG: `; the whole output for a plain `printf` |
+
+The `(ms)` part of the ESP-IDF line is dropped; `timestamp` replaces it.
 
 `freeHeap` and `uptimeMs` are sampled at upload time. During a broker outage the batch is the
 only place they appear. `freeHeap` reads a few KB low (the batch's own JSON is already
@@ -92,10 +107,11 @@ advancing during an outage.
 
 ## Timestamps
 
-Time syncs as UTC via SNTP. Before sync, lines carry an uptime marker, `+00:00:02.719
-(unsynced)`, so they are never mistaken for a date. After sync: local time with a numeric
-offset, `2026-09-01T14:32:07.881+02:00`, in the configured timezone. The `NTP time synchronized`
-line carries `unsynced_delta_ms`: add it to an earlier line's uptime to get its real time.
+Time syncs as UTC via SNTP. Each line is stored with its time: UTC epoch ms once synced,
+uptime before. A line captured before the sync gets its real time at upload, from the offset
+between uptime and UTC measured at the sync, so early boot lines have a `timestamp` too. Only a
+batch uploaded while the clock is still unsynced sends `msSinceBoot` instead. Log times are
+always UTC; the timezone does not change them.
 
-Lines are cut at `LOG_MANAGER_LINE_MAX_LEN` (160 bytes) including the timestamp. A long line is
+Lines are cut at `LOG_MANAGER_LINE_MAX_LEN` (160 bytes) of ESP-IDF output. A long line is
 complete on serial but clipped in the upload.

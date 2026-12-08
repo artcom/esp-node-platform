@@ -2,11 +2,11 @@
  * log_manager — see include/log_manager.h for the public contract.
  *
  * Captures every esp_log line by installing a custom vprintf handler
- * (esp_log_set_vprintf), so no other component needs to change. Lines are
- * timestamped with local wall-clock time + a numeric UTC offset (once SNTP
- * has synced — time itself is always synced/stored as true UTC; the
- * configured timezone only affects display) and appended into a
- * small pool of fixed-size RAM buffers. When the active buffer fills, it's
+ * (esp_log_set_vprintf), so no other component needs to change. Each line is
+ * stored with its time (UTC epoch ms once SNTP has synced, uptime before) and
+ * its ESP-IDF level, in a small pool of fixed-size RAM buffers. At upload a
+ * line becomes {deviceId, timestamp, level, tag, message}; a line captured
+ * before the sync gets its real time then, if the clock has synced since. When the active buffer fills, it's
  * handed off to a dedicated upload task (HTTP POST, JSON body) and a free
  * buffer from the pool becomes the new active one. A buffer that stops
  * filling is uploaded anyway after LOG_MANAGER_IDLE_FLUSH_MS of quiet, so
@@ -53,7 +53,12 @@ typedef enum {
 } buf_state_t;
 
 typedef struct {
+    /* "TAG: text" for ESP_LOGx output (level letter and "(ms)" stripped),
+     * the whole text for anything else, e.g. a plain printf. */
     char lines[LOG_MANAGER_MAX_LINES][LOG_MANAGER_LINE_MAX_LEN];
+    /* UTC epoch ms if the clock was synced at capture, else -(uptime ms + 1). */
+    int64_t times[LOG_MANAGER_MAX_LINES];
+    char levels[LOG_MANAGER_MAX_LINES]; /* ESP-IDF level letter, 0 if none */
     int line_count;
     buf_state_t state;
     uint32_t seq;          /* issued once at hand-off, so a retry re-sends the same number */
@@ -98,64 +103,44 @@ static volatile bool s_time_synced = false;
 
 /* ── Timestamping ────────────────────────────────────────────────────── */
 
-/* Seconds east of UTC for `t`, positive = ahead of UTC (e.g. +7200 for
- * Berlin in summer). Computed portably from mktime()+gmtime_r() alone —
- * doesn't depend on the tm_gmtoff/timegm() extensions this toolchain's
- * libc may not provide. isdst=-1 lets mktime() determine, from TZ's rules,
- * whether DST applies to this particular date/time. */
-static long utc_offset_seconds(time_t t)
-{
-    struct tm tm_gm;
-    gmtime_r(&t, &tm_gm);
-    tm_gm.tm_isdst = -1;
-    return (long)difftime(t, mktime(&tm_gm));
-}
+/* real UTC epoch ms = uptime ms + this, valid once s_time_synced is set. */
+static volatile int64_t s_unsynced_delta_ms = 0;
 
-static void format_timestamp(char *out, size_t out_len)
+/* A line's time as stored in log_buffer_t.times. */
+static int64_t capture_time(void)
 {
     if (s_time_synced) {
         struct timeval tv;
         gettimeofday(&tv, NULL);
-        struct tm tm_local;
-        localtime_r(&tv.tv_sec, &tm_local);
-        long offset_sec = utc_offset_seconds(tv.tv_sec);
-        char sign = offset_sec < 0 ? '-' : '+';
-        long offset_abs = offset_sec < 0 ? -offset_sec : offset_sec;
-        snprintf(out, out_len, "%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02ld:%02ld",
-                 tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
-                 tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec,
-                 (int)(tv.tv_usec / 1000), sign, offset_abs / 3600, (offset_abs % 3600) / 60);
-    } else {
-        /* Uptime-based, clearly not a calendar date, so an early boot line
-         * is never mistaken for a real (pre-sync, 1970-ish) timestamp. */
-        int64_t ms_total = esp_timer_get_time() / 1000;
-        int hh = (int)((ms_total / 3600000) % 100);
-        int mm = (int)((ms_total / 60000) % 60);
-        int ss = (int)((ms_total / 1000) % 60);
-        int ms = (int)(ms_total % 1000);
-        snprintf(out, out_len, "+%02d:%02d:%02d.%03d (unsynced)", hh, mm, ss, ms);
+        return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
     }
+    return -(esp_timer_get_time() / 1000) - 1;
+}
+
+/* ISO 8601 UTC with milliseconds, e.g. "2026-12-08T11:08:43.925Z". */
+static void format_utc_ms(int64_t epoch_ms, char *out, size_t out_len)
+{
+    time_t secs = (time_t)(epoch_ms / 1000);
+    struct tm tm_utc;
+    gmtime_r(&secs, &tm_utc);
+    snprintf(out, out_len, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+             tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+             tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, (int)(epoch_ms % 1000));
 }
 
 static void on_time_sync(struct timeval *tv)
 {
-    (void)tv;
     if (!s_time_synced) {
+        /* Anchor pair for converting the time of a line captured before the
+         * sync: both sides come from tv (real UTC, just set) and
+         * esp_timer_get_time() (the clock capture_time() uses until now),
+         * read at essentially the same instant, so the delta is exact up to
+         * ~1ms. Set before the flag, so a reader that sees the flag sees it. */
+        int64_t utc_ms = (int64_t)tv->tv_sec * 1000 + tv->tv_usec / 1000;
+        s_unsynced_delta_ms = utc_ms - esp_timer_get_time() / 1000;
         s_time_synced = true;
 
-        /* Anchor pair for converting an earlier "+HH:MM:SS.mmm (unsynced)"
-         * line to real UTC: both sides come from tv (real UTC, just set)
-         * and esp_timer_get_time() (the same monotonic clock the
-         * "(unsynced)" marker is built from in format_timestamp()), read
-         * at essentially the same instant, so the delta is exact up to
-         * ~1ms. real_utc_ms = <line's uptime in ms> + delta_ms. */
-        int64_t utc_ms = (int64_t)tv->tv_sec * 1000 + tv->tv_usec / 1000;
-        int64_t uptime_ms = esp_timer_get_time() / 1000;
-        int64_t delta_ms = utc_ms - uptime_ms;
-
-        ESP_LOGI(TAG, "NTP time synchronized — unsynced_delta_ms=%" PRId64
-                       " (add to an earlier \"+HH:MM:SS.mmm (unsynced)\" line's uptime, in ms, "
-                       "to get its real UTC epoch ms)", delta_ms);
+        ESP_LOGI(TAG, "NTP time synchronized");
     }
 }
 
@@ -229,7 +214,7 @@ static void rotate_active_buffer_locked(void)
     s_active_idx = free_idx;
 }
 
-static void append_line(const char *line)
+static void append_line(const char *line, int64_t time, char level)
 {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
 
@@ -237,6 +222,8 @@ static void append_line(const char *line)
     if (buf->line_count < LOG_MANAGER_MAX_LINES) {
         strncpy(buf->lines[buf->line_count], line, LOG_MANAGER_LINE_MAX_LEN - 1);
         buf->lines[buf->line_count][LOG_MANAGER_LINE_MAX_LEN - 1] = '\0';
+        buf->times[buf->line_count] = time;
+        buf->levels[buf->line_count] = level;
         buf->line_count++;
     }
     s_last_append_ms = esp_timer_get_time() / 1000;
@@ -250,22 +237,58 @@ static void append_line(const char *line)
 
 /* ── vprintf hook ────────────────────────────────────────────────────── */
 
+/* Splits an esp_log line ("W (1234) TAG: text", after an optional ANSI color
+ * prefix with CONFIG_LOG_COLORS) into its level letter and "TAG: text".
+ * Returns 0 and leaves *rest at the whole line for anything else, e.g. a
+ * plain printf. A trailing color reset is cut off. */
+static char split_esp_log_line(char *line, char **rest)
+{
+    *rest = line;
+    char *text = line;
+    if (text[0] == '\033' && text[1] == '[') {
+        char *end = strchr(text, 'm');
+        if (end == NULL) {
+            return 0;
+        }
+        text = end + 1;
+    }
+    if (text[0] == '\0' || strchr("EWIDV", text[0]) == NULL || text[1] != ' ' || text[2] != '(') {
+        return 0;
+    }
+    char *close = strstr(text + 3, ") ");
+    if (close == NULL) {
+        return 0;
+    }
+    char *reset = strstr(close, "\033[0m");
+    if (reset != NULL) {
+        *reset = '\0';
+    }
+    *rest = close + 2;
+    return text[0];
+}
+
+/* The shared log levels (http-log-sink #13). */
+static const char *level_name(char level)
+{
+    switch (level) {
+    case 'E': return "error";
+    case 'W': return "warning";
+    case 'I': return "info";
+    case 'D':
+    case 'V': return "debug";
+    default:  return NULL;
+    }
+}
+
 static int log_manager_vprintf(const char *fmt, va_list args)
 {
-    char ts[40];
-    format_timestamp(ts, sizeof(ts));
+    int64_t time = capture_time();
 
     char line[LOG_MANAGER_LINE_MAX_LEN];
-    int n = snprintf(line, sizeof(line), "%s ", ts);
-    if (n < 0) {
-        n = 0;
-    }
-    if ((size_t)n < sizeof(line)) {
-        va_list copy;
-        va_copy(copy, args);
-        vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, copy);
-        va_end(copy);
-    }
+    va_list copy;
+    va_copy(copy, args);
+    vsnprintf(line, sizeof(line), fmt, copy);
+    va_end(copy);
 
     /* esp_log's rendered line ends in "\n" (and possibly "\r\n") — strip it
      * so a captured line is exactly one JSON string. */
@@ -274,7 +297,9 @@ static int log_manager_vprintf(const char *fmt, va_list args)
         line[--len] = '\0';
     }
 
-    append_line(line);
+    char *rest;
+    char level = split_esp_log_line(line, &rest);
+    append_line(rest, time, level);
 
     return s_orig_vprintf ? s_orig_vprintf(fmt, args) : vprintf(fmt, args);
 }
@@ -354,13 +379,43 @@ static void upload_buffer(int idx)
      * allocated. Consistent bias, fine for spotting a trend. */
     cJSON_AddNumberToObject(root, "freeHeap", (double)esp_get_free_heap_size());
     cJSON_AddNumberToObject(root, "uptimeMs", (double)(esp_timer_get_time() / 1000));
-    /* Each line carries the device id, so http-log-sink logs it as one JSON entry
-     * {deviceId, message, ...batch fields} without a batch-level id. */
+    /* One object per line with the shared line fields (http-log-sink #13):
+     * {deviceId, timestamp, level, tag, message}. http-log-sink logs each as
+     * one JSON entry at its level, with the batch fields next to it. */
+    bool synced = s_time_synced;
+    int64_t delta_ms = s_unsynced_delta_ms;
     cJSON *lines = cJSON_AddArrayToObject(root, "lines");
     for (int i = 0; i < buf->line_count; i++) {
         cJSON *line = cJSON_CreateObject();
         cJSON_AddStringToObject(line, "deviceId", s_device_id);
-        cJSON_AddStringToObject(line, "message", buf->lines[i]);
+
+        int64_t time = buf->times[i];
+        if (time < 0 && synced) {
+            time = (-time - 1) + delta_ms;   /* captured before the sync */
+        }
+        if (time >= 0) {
+            char ts[32];
+            format_utc_ms(time, ts, sizeof(ts));
+            cJSON_AddStringToObject(line, "timestamp", ts);
+        } else {
+            cJSON_AddNumberToObject(line, "msSinceBoot", (double)(-time - 1));
+        }
+
+        const char *level = level_name(buf->levels[i]);
+        cJSON_AddStringToObject(line, "level", level != NULL ? level : "info");
+
+        /* "TAG: text" for ESP_LOGx output; a line without a level is all text. */
+        char *text = buf->lines[i];
+        char *sep = level != NULL ? strstr(text, ": ") : NULL;
+        if (sep != NULL) {
+            char tag[LOG_MANAGER_LINE_MAX_LEN];
+            size_t tag_len = (size_t)(sep - text);
+            memcpy(tag, text, tag_len);
+            tag[tag_len] = '\0';
+            cJSON_AddStringToObject(line, "tag", tag);
+            text = sep + 2;
+        }
+        cJSON_AddStringToObject(line, "message", text);
         cJSON_AddItemToArray(lines, line);
     }
 
