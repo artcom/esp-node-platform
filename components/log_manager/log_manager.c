@@ -8,9 +8,9 @@
  * line becomes {deviceId, timestamp, level, tag, message}; a line captured
  * before the sync gets its real time then, if the clock has synced since. When the active buffer fills, it's
  * handed off to a dedicated upload task (HTTP POST, JSON body) and a free
- * buffer from the pool becomes the new active one. A buffer that stops
- * filling is uploaded anyway after LOG_MANAGER_IDLE_FLUSH_MS of quiet, so
- * the age of a line in RAM is bounded whatever the traffic. A failed POST
+ * buffer from the pool becomes the new active one. A buffer that does not
+ * fill is uploaded anyway once its oldest line is LOG_MANAGER_FLUSH_AGE_MS
+ * old, so the age of a line in RAM is bounded whatever the traffic. A failed POST
  * does not discard the batch: it keeps its lines and is re-queued on a later
  * tick, up to LOG_MANAGER_MAX_UPLOAD_ATTEMPTS, so a transient outage costs
  * nothing. If the pool is exhausted (uploads falling behind), the oldest
@@ -60,6 +60,7 @@ typedef struct {
     int64_t times[LOG_MANAGER_MAX_LINES];
     char levels[LOG_MANAGER_MAX_LINES]; /* ESP-IDF level letter, 0 if none */
     int line_count;
+    int64_t first_append_ms; /* uptime of the first line, drives the age flush */
     buf_state_t state;
     uint32_t seq;          /* issued once at hand-off, so a retry re-sends the same number */
     uint8_t  attempts;     /* uploads tried for this batch */
@@ -91,7 +92,6 @@ static uint32_t s_batches_lost_overflow = 0;
 static uint32_t s_batches_lost_offline = 0;
 static uint32_t s_upload_attempts_failed = 0;
 static uint32_t s_batch_seq = 0;
-static int64_t  s_last_append_ms = 0;  /* guarded by s_mutex; drives the idle flush */
 
 static char s_log_server_url[160];
 static char s_device_id[64];
@@ -220,14 +220,15 @@ static void append_line(const char *line, int64_t time, char level)
 
     log_buffer_t *buf = &s_pool[s_active_idx];
     if (buf->line_count < LOG_MANAGER_MAX_LINES) {
+        if (buf->line_count == 0) {
+            buf->first_append_ms = esp_timer_get_time() / 1000;
+        }
         strncpy(buf->lines[buf->line_count], line, LOG_MANAGER_LINE_MAX_LEN - 1);
         buf->lines[buf->line_count][LOG_MANAGER_LINE_MAX_LEN - 1] = '\0';
         buf->times[buf->line_count] = time;
         buf->levels[buf->line_count] = level;
         buf->line_count++;
     }
-    s_last_append_ms = esp_timer_get_time() / 1000;
-
     if (buf->line_count >= LOG_MANAGER_MAX_LINES) {
         rotate_active_buffer_locked();
     }
@@ -467,7 +468,7 @@ static void upload_buffer(int idx)
 
 /* Puts any batch whose retry time has come back on the upload queue. Runs on
  * the upload task's queue-wait timeout, so retries ride the same tick that
- * drives the idle flush — no second timer, and an unreachable sink is retried
+ * drives the age flush — no second timer, and an unreachable sink is retried
  * at that interval instead of being spun against every 5 s. */
 static void requeue_retries(bool force)
 {
@@ -487,23 +488,28 @@ static void requeue_retries(bool force)
     xSemaphoreGive(s_mutex);
 }
 
-/* Hands off a partly-filled active buffer once it has gone quiet, so a line
- * can't sit in RAM until some distant 30th line arrives — on a fielded node
- * the lines worth having are usually the last few before something went wrong.
- * Called only from the upload task, on its queue-wait timeout.
+/* Hands off a partly-filled active buffer once its oldest line is
+ * LOG_MANAGER_FLUSH_AGE_MS old, so a line can't sit in RAM until some distant
+ * 20th line arrives — on a fielded node the lines worth having are usually the
+ * last few before something went wrong. Called only from the upload task, on
+ * its queue-wait timeout.
  *
- * The idle test is against the last append rather than a plain periodic chop:
- * without it, a line written just before the tick would ship immediately in a
- * batch of one, and a steadily-logging device would upload undersized batches
- * forever. rotate_active_buffer_locked() queues the buffer; this same task
+ * The test is against the first line's age, not the time since the last line:
+ * with the latter, a device logging steadily but slowly (lines less than the
+ * interval apart) restarted the clock with every line and held its first line
+ * for many minutes. Against a plain periodic chop it still keeps batches whole:
+ * a line written just before the tick waits its full interval instead of
+ * shipping at once in a batch of one, so a busy device sends at most one
+ * partial batch per interval. rotate_active_buffer_locked() queues the buffer; this same task
  * picks it up on the next loop. It never logs, so taking s_mutex here can't
  * recurse into append_line(). */
-static void flush_idle_buffer(void)
+static void flush_aged_buffer(void)
 {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
 
-    int64_t idle_ms = (esp_timer_get_time() / 1000) - s_last_append_ms;
-    if (s_pool[s_active_idx].line_count > 0 && idle_ms >= LOG_MANAGER_IDLE_FLUSH_MS) {
+    log_buffer_t *buf = &s_pool[s_active_idx];
+    int64_t age_ms = (esp_timer_get_time() / 1000) - buf->first_append_ms;
+    if (buf->line_count > 0 && age_ms >= LOG_MANAGER_FLUSH_AGE_MS) {
         rotate_active_buffer_locked();
     }
 
@@ -515,16 +521,16 @@ static void upload_task(void *arg)
     (void)arg;
     int idx;
     /* Wake on the tick, which is a fraction of the deadlines it checks —
-     * sleeping for exactly LOG_MANAGER_IDLE_FLUSH_MS made every idle flush
-     * land at twice the configured interval. See LOG_MANAGER_FLUSH_TICK_MS. */
-    const TickType_t wait = (LOG_MANAGER_IDLE_FLUSH_MS > 0)
+     * sleeping for exactly the flush interval made every flush land at twice
+     * the configured interval. See LOG_MANAGER_FLUSH_TICK_MS. */
+    const TickType_t wait = (LOG_MANAGER_FLUSH_AGE_MS > 0)
                             ? pdMS_TO_TICKS(LOG_MANAGER_FLUSH_TICK_MS)
                             : portMAX_DELAY;
     while (1) {
         if (xQueueReceive(s_upload_queue, &idx, wait) == pdTRUE) {
             upload_buffer(idx);
         } else {
-            flush_idle_buffer();
+            flush_aged_buffer();
             requeue_retries(false);
         }
     }

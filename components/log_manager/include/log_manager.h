@@ -21,28 +21,29 @@ extern "C" {
                                        * Sized against the boot log, not upload overhead: a boot emits
                                        * ~29 lines, so at 20 the first batch leaves within seconds —
                                        * identity block included — and only the remainder waits for the
-                                       * idle flush. At 30 the whole boot fell just under the threshold
+                                       * age flush. At 30 the whole boot fell just under the threshold
                                        * and nothing left until the flush fired, which a node rebooting
                                        * faster than that never reaches. See README.md. */
 #define LOG_MANAGER_LINE_MAX_LEN  160  /* bytes per captured line of ESP-IDF output */
 #define LOG_MANAGER_POOL_SIZE     3    /* 1 active + up to 2 pending upload/backlog before the oldest is dropped */
-#define LOG_MANAGER_IDLE_FLUSH_MS 60000 /* a partly-filled buffer is uploaded anyway once no new line has
-                                        * arrived for this long, so a line can't sit in RAM indefinitely on
-                                        * a quiet device. Set to 0 to disable and go back to fill-only. */
+#define LOG_MANAGER_FLUSH_AGE_MS  60000 /* a partly-filled buffer is uploaded anyway once its oldest line is
+                                        * this old, so no line sits in RAM longer, however slowly the device
+                                        * logs. Set to 0 to disable and go back to fill-only. */
 #define LOG_MANAGER_RETRY_MS      60000
 #define LOG_MANAGER_FLUSH_TIMEOUT_MS 5000  /* budget for log_manager_flush_now(): it runs on
                                             * the caller's task and its callers are either
                                             * about to reboot or finishing boot, so it must
                                             * be bounded. One POST's own timeout is 5 s. */ /* a failed batch keeps its lines and is re-queued no sooner than
-                                        * this. Checked on the same tick as the idle flush, so a retry
+                                        * this. Checked on the same tick as the age flush, so a retry
                                         * lands within LOG_MANAGER_FLUSH_TICK_MS of its deadline. */
 
 /**
- * How often the upload task wakes to check the idle-flush and retry deadlines,
+ * How often the upload task wakes to check the age-flush and retry deadlines,
  * as opposed to how long those deadlines are.
  *
  * These must not be the same number. When the task both slept for
- * LOG_MANAGER_IDLE_FLUSH_MS and required that much idle time, a line captured
+ * the flush interval and required that much idle time (the flush then used
+ * the time since the last line), a line captured
  * just after a wake-up measured a few milliseconds short of the threshold at
  * the next one, so it waited a further full interval — making the effective
  * latency twice the configured value, reproducibly rather than occasionally.
@@ -54,7 +55,7 @@ extern "C" {
  * integers.
  */
 #define LOG_MANAGER_FLUSH_TICK_MS \
-    (LOG_MANAGER_IDLE_FLUSH_MS >= 4000 ? (LOG_MANAGER_IDLE_FLUSH_MS / 4) : 1000)
+    (LOG_MANAGER_FLUSH_AGE_MS >= 4000 ? (LOG_MANAGER_FLUSH_AGE_MS / 4) : 1000)
 #define LOG_MANAGER_MAX_UPLOAD_ATTEMPTS 3 /* attempts per batch before it is dropped for good. Bounded so a
                                            * permanently dead sink cannot pin a buffer forever — and the
                                            * pool can reclaim a retrying buffer sooner under pressure. */
